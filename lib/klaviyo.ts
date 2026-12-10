@@ -1,4 +1,5 @@
 import type { Db } from "./db";
+import { makeKonfig, makeTilmeld, MakeFejl } from "./make";
 
 /**
  * Overførsel af bekræftede tilmeldte til Dansk Folkepartis nyhedsbrevssystem, Klaviyo (godkendt af Morten 9/11-2026).
@@ -56,6 +57,8 @@ export interface KlaviyoKlient {
   /** Fjerner egne felter og, med `navn`, også fornavn og efternavn. */
   fjernFelter(id: string, felter: string[], o?: { navn?: boolean }): Promise<void>;
   fjernFraListe(id: string): Promise<void>;
+  /** Kun Make: fjerner personen fra DF's liste. Erstatter de fire Klaviyo-trin ved sletning. */
+  fjernPerson?(email: string): Promise<void>;
 }
 
 export interface Afhaengigheder {
@@ -148,6 +151,45 @@ export function klaviyoKlient(fetchFn: typeof fetch = fetch): KlaviyoKlient | nu
   };
 }
 
+/**
+ * Klienten til DF's liste i Make (fra december 2026), hvis Make er sat op; ellers null. Make har ét kald til
+ * oprettelse og opdatering, så abonner() er tom, og profilen slås ikke op (Pris emne sendes som EL priser).
+ * Fejl fra Make vendes til KlaviyoFejl med samme status, så genforsøg virker som før.
+ */
+export function makeKlient(fetchFn: typeof fetch = fetch): KlaviyoKlient | null {
+  const k = makeKonfig();
+  if (!k) return null;
+  const ikkeIMake = async () => {
+    throw new Error("Make: trinnet findes ikke i Make");
+  };
+  return {
+    async hentProfil() {
+      return null;
+    },
+    async importer({ email, postnummer, prisEmne, navn }) {
+      try {
+        await makeTilmeld(k, { email, postnummer, fornavn: navn?.fornavn, efternavn: navn?.efternavn, kilde: KILDE, prisEmne }, fetchFn);
+      } catch (e) {
+        if (e instanceof MakeFejl) throw new KlaviyoFejl(e.message, e.status);
+        throw e;
+      }
+    },
+    async abonner() {},
+    saetPrisEmne: ikkeIMake,
+    fjernFelter: ikkeIMake,
+    fjernFraListe: ikkeIMake,
+    async fjernPerson() {
+      // Bygges, når DF har oplyst, hvordan en person fjernes i Make (plan/make-overgang).
+      throw new KlaviyoFejl("Make: sletning er ikke bygget endnu", 400);
+    },
+  };
+}
+
+/** DF's nyhedsbrevssystem: Make, når det er sat op, ellers Klaviyo. Null, når ingen af dem er sat op. */
+export function nyhedsKlient(fetchFn: typeof fetch = fetch): KlaviyoKlient | null {
+  return makeKlient(fetchFn) ?? klaviyoKlient(fetchFn);
+}
+
 function kanGenproeves(e: unknown): boolean {
   if (e instanceof KlaviyoFejl) return e.status === undefined || e.status === 429 || e.status >= 500;
   return true; // netværksfejl og timeout
@@ -215,7 +257,7 @@ async function overfoerPerson(db: Db, klient: KlaviyoKlient, afh: Afhaengigheder
 export async function overfoerEn(
   db: Db,
   id: string,
-  afh: Afhaengigheder = { klient: klaviyoKlient() },
+  afh: Afhaengigheder = { klient: nyhedsKlient() },
   nu: Date = new Date(),
   fra: Date = KLAVIYO_FRA,
 ): Promise<Udfald> {
@@ -236,7 +278,7 @@ export async function overfoerEn(
 /** Hver time: overfør udvalgte, der endnu ikke er overført (også efter fejl). Stopper ved første fejl. Kaster aldrig. */
 export async function overfoerManglende(
   db: Db,
-  afh: Afhaengigheder = { klient: klaviyoKlient() },
+  afh: Afhaengigheder = { klient: nyhedsKlient() },
   nu: Date = new Date(),
   { fra = KLAVIYO_FRA, maks = 50 }: { fra?: Date; maks?: number } = {},
 ): Promise<{ overfoert: number; fejlet: number }> {
@@ -269,7 +311,7 @@ export interface EfterAendring {
 }
 
 /** Efter skift af postnummer: send det nye postnummer, hvis personen er overført. Rører ikke "Pris emne". Kaster aldrig. */
-export async function postnummerTilKlaviyo(p: EfterAendring, afh: Afhaengigheder = { klient: klaviyoKlient() }): Promise<void> {
+export async function postnummerTilKlaviyo(p: EfterAendring, afh: Afhaengigheder = { klient: nyhedsKlient() }): Promise<void> {
   const klient = afh.klient;
   if (!klient || !p.overfoert) return;
   try {
@@ -280,10 +322,14 @@ export async function postnummerTilKlaviyo(p: EfterAendring, afh: Afhaengigheder
 }
 
 /** Efter sletning: fjern EL priser, og står der ikke andet, også Zipcode, navnet og listen. Kaster aldrig. */
-export async function sletIKlaviyo(p: EfterAendring, afh: Afhaengigheder = { klient: klaviyoKlient() }): Promise<void> {
+export async function sletIKlaviyo(p: EfterAendring, afh: Afhaengigheder = { klient: nyhedsKlient() }): Promise<void> {
   const klient = afh.klient;
   if (!klient || !p.overfoert) return;
   try {
+    if (klient.fjernPerson) {
+      await medForsoeg(() => klient.fjernPerson!(p.email), afh);
+      return;
+    }
     const profil = await medForsoeg(() => klient.hentProfil(p.email), afh);
     if (!profil) return;
     const rest = profil.prisEmne.filter((v) => v !== EL_PRISER);
@@ -295,6 +341,9 @@ export async function sletIKlaviyo(p: EfterAendring, afh: Afhaengigheder = { kli
     await medForsoeg(() => klient.fjernFraListe(profil.id), afh);
   } catch (e) {
     // Sletningen hos os er gennemført. Logges uden e-mailadresse, så den kan klares manuelt.
-    console.error("Klaviyo: sletning fejlede – skal klares manuelt i Klaviyo", fejltekst(e));
+    console.error(
+      klient.fjernPerson ? "Make: sletning fejlede – skal klares manuelt i Make" : "Klaviyo: sletning fejlede – skal klares manuelt i Klaviyo",
+      fejltekst(e),
+    );
   }
 }
