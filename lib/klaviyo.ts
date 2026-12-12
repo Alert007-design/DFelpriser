@@ -1,4 +1,5 @@
 import type { Db } from "./db";
+import { makeKlient, MakeFejl } from "./make";
 
 /**
  * Overførsel af bekræftede tilmeldte til Dansk Folkepartis nyhedsbrevssystem, Klaviyo (godkendt af Morten 9/11-2026).
@@ -74,8 +75,14 @@ function somListe(v: unknown): string[] {
   return [];
 }
 
-/** Klienten, hvis både nøgle og liste er sat; ellers null (overførsel slået fra). */
+/**
+ * Klienten til DF's nyhedsbrevssystem. Er Make sat op (MAKE_API_USER, MAKE_API_KEY og MAKE_LIST_ID), bruges Make
+ * (afløser Klaviyo fra 16/12-2026, se lib/make.ts). Ellers Klaviyo, hvis både nøgle og liste er sat; ellers null
+ * (overførsel slået fra). Kolonnerne klaviyo_* gælder for det system, der er i brug.
+ */
 export function klaviyoKlient(fetchFn: typeof fetch = fetch): KlaviyoKlient | null {
+  const make = makeKlient(fetchFn);
+  if (make) return make;
   const noegle = (process.env.KLAVIYO_API_KEY ?? "").trim();
   const liste = (process.env.KLAVIYO_LIST_ID ?? "").trim();
   if (!noegle || !liste) return null;
@@ -149,7 +156,7 @@ export function klaviyoKlient(fetchFn: typeof fetch = fetch): KlaviyoKlient | nu
 }
 
 function kanGenproeves(e: unknown): boolean {
-  if (e instanceof KlaviyoFejl) return e.status === undefined || e.status === 429 || e.status >= 500;
+  if (e instanceof KlaviyoFejl || e instanceof MakeFejl) return e.status === undefined || e.status === 429 || e.status >= 500;
   return true; // netværksfejl og timeout
 }
 
